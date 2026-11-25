@@ -14,6 +14,25 @@ A VEX IQ 2nd gen gantry robot with a claw that picks up and sorts boxes by heigh
 3. Use **Build**, then **Download** (or **Run**) from the VEX extension.
 4. Raise the claw by hand to the start mark, place the boxes, and press the Touch LED.
 
+## Testing
+Set `TESTMODE` in `include/vex.h` to `1` to open a test menu on the Brain instead of the real program (set it back to `0` for a real run). Use the Brain's left/right buttons to pick a test and the check button to run it. Press the Touch LED to move through each step. Results show on the Brain screen and are printed to the console.
+
+Run the tests in order. Each one adds one more part, so when something breaks you know which part it is.
+
+| Test | Checks | Use it to tune |
+|---|---|---|
+| 1 X left/right | x motor moves towards the bumper, then back | x motor direction, `CONVERSION_X` (turns / mm measured with a ruler) |
+| 2 Y up/down | claw goes down, then back up | y motor direction, `CONVERSION_Y` |
+| 3 Claw | claw closes, opens, then stops on a box by timing out | claw direction, `CLAWCLOSE`, `CLAWTIMEOUT` |
+| 4 Sensor readings | live distance, brightness, bumper and encoder readings | `SCANHEIGHT`, `BOXTHRESHOLD`, `HOMEBRIGHTNESS` |
+| 5 Calibrate | `calibrateGantry()` finds home | calibration |
+| 6 Move to points | `moveto()` goes to the middle of the rail, halfway down, then home | `XMAX`, `YMAX`, both conversions |
+| 7 Scan boxes | `dataCollection()` finds each box's x and height | `SCANSPEED`, `BOXTIMEOUT` |
+| 8 Pick up 1 box | `pickupandplace()` lifts the first box and puts it back, then rescans | `CLAWCLOSE`, `SPEED` |
+| 9 Full sort | `sorting()` and `verifysort()` | everything |
+
+The tests move at `TESTSPEED`, and each single test move stops itself after `TESTTIMEOUT` seconds. Tests 7 to 9 use the real `SCANSPEED` and `SPEED`, so tune those first.
+
 ## Rules
 - Device objects (e.g. `vex::brain Brain;`, motors, sensors) are the only globals, following the standard VEXcode setup. Define each once only, in `main.cpp`. Other files see them through `extern` declarations in a header.
 - Everything else (positions, box data, counters) must be a local variable passed into functions as parameters (by reference when a function needs to change it). `#define` constants are fine.

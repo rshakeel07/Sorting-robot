@@ -30,6 +30,14 @@
 #define BUFFER 10      // gap left on each side of a box when placing it (mm)
 #define HEIGHTTOLERANCE 3 // heights this close (mm) count as equal when verifying, to allow for sensor jitter
 
+// testing (Tests.cpp)
+#define TESTMODE 1       // 1 = start the test menu instead of the real program, 0 = run the real program
+#define TESTSPEED 30     // motor speed (percent) used by the tests, since SPEED is still a placeholder
+#define TESTTIMEOUT 5    // max seconds a single test move runs before it stops itself
+#define TESTTURNSX 2     // how many motor turns the x test moves the carriage
+#define TESTTURNSY 1     // how many motor turns the y test lowers the claw
+#define TESTCLAWPERCENT 50 // how far the claw test closes the claw (percent of max claw angle)
+
 // ---------- Devices (the only globals; defined once in main.cpp) ----------
 extern vex::brain Brain;
 extern vex::motor xMotor;
@@ -55,5 +63,21 @@ void claw(bool open, double speed, double percentage);          // Claw.cpp
 void clawres();                                                 // Claw.cpp
 void moveto(double x_tar, double y_tar, double &x_cur, double &y_cur, double speed); // Inversekin.cpp
 void pickupandplace(double xbox, double ybox, double &x_cur, double &y_cur, double x_tar, double y_tar); // pickup.cpp
+
+// tests (Tests.cpp)
+void waitforled();                                              // Tests.cpp
+double testjog(vex::motor &testMotor, double targetTurns, bool watchBumper); // Tests.cpp
+bool teststart(double &x_cur, double &y_cur);                   // Tests.cpp
+void testhome(double &x_cur, double &y_cur);                    // Tests.cpp
+void testx();                                                   // Tests.cpp
+void testy();                                                   // Tests.cpp
+void testclaw();                                                // Tests.cpp
+void testsensors();                                             // Tests.cpp
+void testcalibrate();                                           // Tests.cpp
+void testmoveto();                                              // Tests.cpp
+void testscan();                                                // Tests.cpp
+void testpickup();                                              // Tests.cpp
+void testsort();                                                // Tests.cpp
+void runtests();                                                // Tests.cpp
 
 #endif
