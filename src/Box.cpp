@@ -2,48 +2,18 @@
 
 using namespace vex;
 
-// Box.cpp: everything about reading the distance sensor and turning readings into boxes.
-// Every sensor pass in the program (full scans, finding a box, checking a drop spot, checking a landing)
-// goes through sweeprail(), so they all find edges the same way and give the same coordinates.
-
-// the middle value of three readings: one bad reading can't move it (a "median filter")
-double median3(double a, double b, double c)
+// table distance, middle of 9 readings
+double readtable()
 {
-    double middle = a;
-    if ((b >= a && b <= c) || (b <= a && b >= c))
-    {
-        middle = b;
-    }
-    else if ((c >= a && c <= b) || (c <= a && c >= b))
-    {
-        middle = c;
-    }
-    return middle;
-}
-
-// takes up to 15 readings SAMPLEMS apart while the robot is still, and returns their median
-// spread = biggest minus smallest reading (how noisy the sensor is right now)
-double readmedian(int samples, double &spread)
-{
-    const int maxSamples = 15;
-    double r[maxSamples];
-    if (samples > maxSamples)
-    {
-        samples = maxSamples;
-    }
-    if (samples < 1)
-    {
-        samples = 1;
-    }
-    for (int i = 0; i < samples; i++)
+    double r[9];
+    for (int i = 0; i < 9; i++)
     {
         r[i] = Distance4.objectDistance(mm);
-        wait(SAMPLEMS, msec);
+        wait(20, msec);
     }
-    // bubble sort the readings, then take the middle one
-    for (int i = 0; i < samples - 1; i++)
+    for (int i = 0; i < 8; i++)
     {
-        for (int j = 0; j < samples - 1 - i; j++)
+        for (int j = 0; j < 8 - i; j++)
         {
             if (r[j] > r[j + 1])
             {
@@ -53,373 +23,130 @@ double readmedian(int samples, double &spread)
             }
         }
     }
-    spread = r[samples - 1] - r[0];
-    return r[samples / 2];
+    return r[4];
 }
 
-// same as readmedian() when the spread isn't needed
-double readdistance(int samples)
+// keep it if it's wide enough to be a box (6 mm)
+int addbox(double boxes[MAXBOXES][BOXDATA], int count, double startX, double endX, double height)
 {
-    double spread = 0;
-    return readmedian(samples, spread);
+    if (endX - startX >= 6)
+    {
+        boxes[count][BOXX] = (startX + endX) / 2;
+        boxes[count][BOXH] = height;
+        boxes[count][BOXW] = endX - startX;
+        count++;
+    }
+    return count;
 }
 
-// turns one stretch of "box" readings into a row of a box array: x of the centre, height, width and reliability
-// a and b are the two edges (either order); aCut / bCut = that edge is only where the sweep started or stopped,
-// not a real edge of the box. minReading = closest filtered reading over the box (its top)
-// tableNear = the table reading right beside this box (the table is not the same distance everywhere along the rail),
-// so height = tableNear - minReading
-// returns false if the stretch is too narrow to be a box (flicker), and then the row isn't filled in
-bool recordbox(double row[BOXDATA], double a, double b, bool aCut, bool bCut, double minReading, double tableNear)
+// sweep home -> bumper. box = reading closer than the table
+int scanrail(double boxes[MAXBOXES][BOXDATA], double &x_cur, double table)
 {
-    double low = a; // edge closer to home
-    double high = b;
-    bool lowCut = aCut;
-    bool highCut = bCut;
-    if (a > b)
-    {
-        low = b;
-        high = a;
-        lowCut = bCut;
-        highCut = aCut;
-    }
-    double width = high - low;
-    double centre = (low + high) / 2;
-    int quality = QFULL;
-    bool isBox = true;
+    show("Scanning");
+    // claw up first, the sensor rides on it
+    raisetotop();
+    movex(0, x_cur);
 
-    if (lowCut && highCut)
-    {
-        quality = QUNRELIABLE; // the box covers the whole sweep: no real edge at all
-    }
-    else if (highCut)
-    {
-        centre = low + BOXWIDTH / 2.0; // only the home-side edge is real
-        quality = QPARTIAL;
-    }
-    else if (lowCut)
-    {
-        centre = high - BOXWIDTH / 2.0; // only the bumper-side edge is real
-        quality = QPARTIAL;
-    }
-    else if (width < MINBOXSEEN)
-    {
-        isBox = false; // flicker
-    }
-    else if (width > MAXOBJWIDTH)
-    {
-        quality = QUNRELIABLE; // too wide for one box (two touching boxes, or not a box)
-    }
-    else if (fabs(width - BOXWIDTH) > WIDTHTOL)
-    {
-        quality = QPARTIAL; // a strange width: probably only part of the box is under the beam
-    }
-
-    if (isBox)
-    {
-        row[BOXX] = centre;
-        row[BOXH] = tableNear - minReading;
-        row[BOXW] = width;
-        row[BOXQ] = quality;
-        row[BOXT] = tableNear;
-    }
-    return isBox;
-}
-
-// sweeps the sensor from fromX to toX at speed (the claw must already be at the top), recording every box it passes.
-// - one reading every SAMPLEMS, filtered with the median of the last 3 (median3)
-// - a box STARTS when the filtered reading is BOXENTER closer than the table for EDGECHECKS readings in a row,
-//   and ENDS when it is back within BOXEXIT of the table for EDGECHECKS readings in a row. Two different levels
-//   (hysteresis) mean a box right at the threshold can't flicker in and out
-// - each edge is recorded at the first reading of its run, then moved back by (measured speed x sensor delay),
-//   so forward and reverse sweeps, at any speed, give the same coordinates
-// stopAtFirst = true: stop as soon as one whole box has been seen
-// status: SCAN_OK, SCAN_TIMEOUT (didn't get to toX), SCAN_SENSOR (no sensor / mostly invalid readings),
-// SCAN_TOOMANY (ran out of rows). returns the number of objects recorded in objects[]
-int sweeprail(double fromX, double toX, double speed, double scanHeight, bool stopAtFirst,
-              double objects[ARRLENGTH][BOXDATA], int &status, double &x_cur)
-{
-    fillarray(objects);
-    status = SCAN_OK;
-    if (fromX < 0)
-    {
-        fromX = 0;
-    }
-    if (fromX > XMAX)
-    {
-        fromX = XMAX;
-    }
-    if (toX < 0)
-    {
-        toX = 0;
-    }
-    if (toX > XMAX)
-    {
-        toX = XMAX;
-    }
-    if (!Distance4.installed())
-    {
-        status = SCAN_SENSOR;
-        printf("[ERROR] Sweep: the distance sensor is not detected on its port\n");
-        return 0;
-    }
-    if (!movex(fromX, SPEED, x_cur))
-    {
-        status = SCAN_TIMEOUT;
-        printf("[ERROR] Sweep: could not get to the start x = %.1f (at %.1f)\n", fromX, x_cur);
-        return 0;
-    }
-    wait(100, msec); // let the carriage settle
-
-    bool forwardDir = toX > fromX;
-    double dir = -1;
-    if (forwardDir)
-    {
-        dir = 1;
-    }
-    // edges as they were seen during the sweep (corrected for the sensor delay afterwards)
-    double rawStart[ARRLENGTH];
-    double rawEnd[ARRLENGTH];
-    double minRead[ARRLENGTH];
-    double tableBefore[ARRLENGTH]; // the table reading just before / just after each box (-1 = not seen)
-    double tableAfter[ARRLENGTH];
-    bool cutStart[ARRLENGTH];
-    bool cutEnd[ARRLENGTH];
     int count = 0;
-
-    double xStart = xMotor.position(turns) * CONVERSION_X;
-    double xNow = xStart;
-    double first = readdistance(3);
-    double r1 = first; // the last three readings
-    double r2 = first;
-    double r3 = first;
-
-    // the table is not the same distance below the sensor all along the rail (on the robot it read ~147 mm at home and
-    // ~155-160 mm near the bumper), so the sweep keeps track of the table where it is now (localTable) and measures
-    // each box against the table right beside it. it starts from the first reading if that looks like table
-    double localTable = scanHeight;
-    if (first >= scanHeight - BOXENTER && fabs(first - scanHeight) <= TABLEDRIFT)
-    {
-        localTable = first;
-    }
-    double enterLevel = localTable - BOXENTER; // readings below this = box
-    double exitLevel = localTable - BOXEXIT;   // readings above this = table again
-    bool inBox = first < enterLevel; // already over a box when the sweep starts?
-    if (inBox)
-    {
-        rawStart[0] = xStart;
-        cutStart[0] = true;
-        minRead[0] = first;
-        tableBefore[0] = -1;
-    }
-    int run = 0;         // filtered readings in a row that disagree with inBox
-    double runX = xNow;  // x of the first reading of that run (where the edge is)
-    double runMin = first;
-    int samples = 0;
-    int badSamples = 0;
-    bool atEnd = false;
-    bool stopNow = false;
+    bool inBox = false;
+    int run = 0;      // readings in a row saying there's an edge
+    double edgeX = 0; // where that run began
+    double startX = 0;
+    double height = 0;
+    double sweepStart = x_cur;
 
     timer sweepTimer;
     sweepTimer.clear();
-    if (forwardDir)
+    xMotor.spin(forward, SCANSPEED, percent);
+    while (x_cur < XMAX && !Bumper7.pressing() && count < MAXBOXES && sweepTimer.time(seconds) < 15)
     {
-        xMotor.spin(forward, speed, percent);
-    }
-    else
-    {
-        xMotor.spin(reverse, speed, percent);
-    }
-    while (!atEnd && !stopNow && count < ARRLENGTH && sweepTimer.time(seconds) < MOVETIMEOUT)
-    {
-        checkestop(); // Touch LED pressed = emergency stop
-        wait(SAMPLEMS, msec);
-        xNow = xMotor.position(turns) * CONVERSION_X;
-        double raw = Distance4.objectDistance(mm);
-        samples++;
-        if (raw <= 0 || raw >= SENSORMAXMM)
-        {
-            badSamples++;
-            raw = r3; // ignore an invalid reading: keep the last one
-        }
-        r1 = r2;
-        r2 = r3;
-        r3 = raw;
-        double f = median3(r1, r2, r3);
+        checkestop();
+        wait(20, msec);
+        x_cur = xMotor.position(turns) * CONVERSION_X;
+        double diff = table - Distance4.objectDistance(mm);
 
-        if (!inBox)
+        // tallest point
+        if (inBox && diff > height)
         {
-            if (f < enterLevel)
+            height = diff;
+        }
+
+        // edge needs a few in a row
+        if ((diff > BOXDIFF) != inBox)
+        {
+            if (run == 0)
             {
-                if (run == 0)
-                {
-                    runX = xNow;
-                    runMin = f;
-                }
-                run++;
-                if (f < runMin)
-                {
-                    runMin = f;
-                }
+                edgeX = x_cur;
             }
-            else
-            {
-                run = 0;
-                // a table reading: follow the table slowly. only readings near (or further than) the current table
-                // count, so a box can never drag it, and it can't wander more than TABLEDRIFT from the baseline
-                if (f > localTable - TABLETRACK && fabs(f - scanHeight) <= TABLEDRIFT)
-                {
-                    localTable = localTable + (f - localTable) / 4;
-                    enterLevel = localTable - BOXENTER;
-                    exitLevel = localTable - BOXEXIT;
-                }
-            }
-            if (run >= EDGECHECKS) // a real front edge at runX
-            {
-                inBox = true;
-                run = 0;
-                rawStart[count] = runX;
-                cutStart[count] = false;
-                minRead[count] = runMin;
-                tableBefore[count] = localTable;
-            }
+            run++;
         }
         else
         {
-            if (f < minRead[count])
+            run = 0;
+        }
+        if (run >= EDGECHECKS)
+        {
+            run = 0;
+            inBox = !inBox;
+            if (inBox)
             {
-                minRead[count] = f;
-            }
-            if (f > exitLevel)
-            {
-                if (run == 0)
-                {
-                    runX = xNow;
-                }
-                run++;
+                startX = edgeX;
+                height = diff;
             }
             else
             {
-                run = 0;
+                count = addbox(boxes, count, startX, edgeX, height);
             }
-            if (run >= EDGECHECKS) // a real back edge at runX
-            {
-                inBox = false;
-                run = 0;
-                rawEnd[count] = runX;
-                cutEnd[count] = false;
-                tableAfter[count] = -1;
-                if (fabs(f - scanHeight) <= TABLEDRIFT)
-                {
-                    tableAfter[count] = f; // back on the table: this reading is the table just after the box
-                }
-                count++;
-                if (stopAtFirst)
-                {
-                    stopNow = true;
-                }
-            }
-        }
-
-        if (forwardDir)
-        {
-            atEnd = xNow >= toX - MOVETOL || Bumper7.pressing(); // never push against the bumper
-        }
-        else
-        {
-            atEnd = xNow <= toX + MOVETOL;
         }
     }
     xMotor.stop(brake);
-    double elapsedMs = sweepTimer.time(msec);
 
-    if (inBox && count < ARRLENGTH) // the sweep ended over a box: that edge is only the end of the sweep
+    // rail ran out mid box
+    if (inBox && count < MAXBOXES)
     {
-        rawEnd[count] = xNow;
-        cutEnd[count] = true;
-        tableAfter[count] = -1;
-        count++;
-    }
-    if (!atEnd && !stopNow)
-    {
-        if (count >= ARRLENGTH)
-        {
-            status = SCAN_TOOMANY;
-        }
-        else
-        {
-            status = SCAN_TIMEOUT;
-        }
-    }
-    if (samples > 0 && badSamples * 2 > samples)
-    {
-        status = SCAN_SENSOR;
+        count = addbox(boxes, count, startX, x_cur, height);
     }
 
-    // sensor delay: an edge is reported (speed x delay) after the sensor passes it, so move every real edge back.
-    // the median of 3 adds about one more reading of delay
-    double speedMeasured = 0;
-    if (elapsedMs > 50)
-    {
-        speedMeasured = fabs(xNow - xStart) / (elapsedMs / 1000.0);
-    }
-    double lag = speedMeasured * (SENSORLAGMS + SAMPLEMS) / 1000.0;
-
-    int kept = 0;
+    // sensor's ~150 ms late, slide them back
+    double lag = (x_cur - sweepStart) / sweepTimer.time(seconds) * 0.15;
     for (int i = 0; i < count; i++)
     {
-        double a = rawStart[i];
-        double b = rawEnd[i];
-        if (!cutStart[i])
-        {
-            a = a - dir * lag;
-        }
-        if (!cutEnd[i])
-        {
-            b = b - dir * lag;
-        }
-        // the table beside this box: the average of the table just before and just after it, or whichever was seen
-        double tableNear = scanHeight;
-        if (tableBefore[i] > 0 && tableAfter[i] > 0)
-        {
-            tableNear = (tableBefore[i] + tableAfter[i]) / 2;
-        }
-        else if (tableBefore[i] > 0)
-        {
-            tableNear = tableBefore[i];
-        }
-        else if (tableAfter[i] > 0)
-        {
-            tableNear = tableAfter[i];
-        }
-        if (recordbox(objects[kept], a, b, cutStart[i], cutEnd[i], minRead[i], tableNear))
-        {
-            kept++;
-        }
+        boxes[i][BOXX] -= lag;
+        printf("[SCAN] box at x %.1f, height %.1f, width %.1f\n", boxes[i][BOXX], boxes[i][BOXH], boxes[i][BOXW]);
     }
-
-    x_cur = xMotor.position(turns) * CONVERSION_X;
-    if (x_cur < 0)
-    {
-        x_cur = 0;
-    }
-    if (x_cur > XMAX)
-    {
-        x_cur = XMAX;
-    }
-    printf("[SCAN] Sweep %.1f -> %.1f mm at %.0f mm/s (delay correction %.1f mm): %d object(s), %s\n",
-           xStart, xNow, speedMeasured, lag, kept, scanstatusname(status));
-    return kept;
+    return count;
 }
 
-// waits 30 seconds at the bumper end so someone can put boxes down (main() then scans back toward home)
-void nobox()
+// bubble sort, shortest first. within 2.5 mm = same height, leave them
+void sortboxes(double boxes[MAXBOXES][BOXDATA], int n)
 {
-    printf("[SCAN] No boxes found. Waiting 30 s for boxes to be placed\n");
+    for (int i = 0; i < n - 1; i++)
+    {
+        for (int j = 0; j < n - 1 - i; j++)
+        {
+            if (boxes[j][BOXH] > boxes[j + 1][BOXH] + 2.5)
+            {
+                for (int k = 0; k < BOXDATA; k++)
+                {
+                    double temp = boxes[j][k];
+                    boxes[j][k] = boxes[j + 1][k];
+                    boxes[j + 1][k] = temp;
+                }
+            }
+        }
+    }
+}
+
+// nothing found. home, wait 15 s, then it scans once more
+void nobox(double &x_cur)
+{
+    show("No boxes, waiting");
+    printf("[SCAN] no boxes, waiting 15 s\n");
+    movex(0, x_cur);
     timer waitTimer;
     waitTimer.clear();
-    while (waitTimer.time(seconds) < 30)
+    while (waitTimer.time(seconds) < 15)
     {
-        checkestop(); // Touch LED pressed = emergency stop
+        checkestop();
     }
 }
