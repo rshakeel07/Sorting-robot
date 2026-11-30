@@ -2,12 +2,12 @@
 
 using namespace vex;
 
-// sets every entry in the box array to 0
-void fillarray(double arr[ARRLENGTH][2])
+// sets every entry in a box array to 0
+void fillarray(double arr[ARRLENGTH][BOXDATA])
 {
     for (int i = 0; i < ARRLENGTH; i++)
     {
-        for (int j = 0; j < 2; j++)
+        for (int j = 0; j < BOXDATA; j++)
         {
             arr[i][j] = 0.0;
         }

@@ -2,66 +2,136 @@
 
 using namespace vex;
 
-// returns true once a scan reaches the end of the rail
-// a forward scan ends at the bumper (x = XMAX), a reverse scan ends back at home (x = 0)
-bool scanend(bool forwardScan)
+// a short name for a scan status, for the terminal
+const char *scanstatusname(int status)
 {
-    if (forwardScan)
+    const char *name = "unknown";
+    if (status == SCAN_OK)
     {
-        return Bumper7.pressing();
+        name = "complete";
     }
-    return xMotor.position(turns) <= 0;
+    else if (status == SCAN_TIMEOUT)
+    {
+        name = "TIMED OUT";
+    }
+    else if (status == SCAN_TOOMANY)
+    {
+        name = "TOO MANY OBJECTS";
+    }
+    else if (status == SCAN_SENSOR)
+    {
+        name = "SENSOR FAULT";
+    }
+    else if (status == SCAN_MERGED)
+    {
+        name = "BOXES TOO CLOSE TO SEPARATE";
+    }
+    else if (status == SCAN_NOTTOP)
+    {
+        name = "CLAW NOT AT THE TOP";
+    }
+    return name;
 }
 
-// scans along the rail at a constant slow speed with the claw at the top, recording every box it finds
-// forwardScan = true scans from home to the bumper, false scans from the bumper back to home
-// boxes[i][0] = x of the centre of box i (mm), boxes[i][1] = height of box i (mm)
-// returns the number of boxes found (m)
-int dataCollection(double boxes[ARRLENGTH][2], bool forwardScan, double &x_cur, double &y_cur)
+// prints every box in an array, one line each
+void printboxes(const char *prefix, double boxes[ARRLENGTH][BOXDATA], int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        const char *quality = "full width seen";
+        if (boxes[i][BOXQ] == QPARTIAL)
+        {
+            quality = "PARTLY seen";
+        }
+        else if (boxes[i][BOXQ] == QUNRELIABLE)
+        {
+            quality = "UNRELIABLE";
+        }
+        printf("%s Box %d: x=%.1f mm, height=%.1f mm, width=%.1f mm (%s)\n", prefix, i + 1, boxes[i][BOXX],
+               boxes[i][BOXH], boxes[i][BOXW], quality);
+    }
+}
+
+// scans the whole rail with the claw at the top and records every box: boxes[i] = x of the centre, height, width, reliability
+// forwardScan = true: home -> bumper. false: bumper -> home. Both give the same coordinates (sweeprail() corrects the delay)
+// 1. raises the claw to the real top (raisetotop()), so every scan is from the same height
+// 2. goes to the start end of the rail
+// 3. re-measures the empty table there: within BASELINESHIFT of scanHeight = new baseline (scanHeight is by reference)
+// 4. sweeps the rail at SCANSPEED (sweeprail())
+// scanStatus tells whether the scan can be trusted: SCAN_OK, or why not (see scanstatusname())
+// returns the number of objects found
+int dataCollection(double boxes[ARRLENGTH][BOXDATA], bool forwardScan, double &x_cur, double &y_cur, double &scanHeight,
+                   int &scanStatus)
 {
     fillarray(boxes);
-    int count = 0;
+    scanStatus = SCAN_OK;
+    printf("[SCAN] Starting a %s scan\n", forwardScan ? "forward (home -> bumper)" : "reverse (bumper -> home)");
 
-    moveto(x_cur, 0, x_cur, y_cur, SPEED); // raises the claw to the top before scanning
-
-    if (forwardScan)
+    if (!raisetotop(y_cur))
     {
-        xMotor.spin(forward, SCANSPEED, percent);
+        scanStatus = SCAN_NOTTOP;
+        printf("[ERROR] Scan not started: the claw did not reach the top, so the scanning height is unknown\n");
+        return 0;
+    }
+
+    double startX = 0;
+    double endX = XMAX;
+    if (!forwardScan)
+    {
+        startX = XMAX;
+        endX = 0;
+    }
+    if (!movex(startX, SPEED, x_cur))
+    {
+        scanStatus = SCAN_TIMEOUT;
+        printf("[ERROR] Scan not started: could not reach the start of the rail (x = %.1f)\n", x_cur);
+        return 0;
+    }
+
+    // re-measure the empty table at the start end
+    double spread = 0;
+    double tableNow = readmedian(7, spread);
+    if (fabs(tableNow - scanHeight) <= BASELINESHIFT)
+    {
+        if (fabs(tableNow - scanHeight) > 1)
+        {
+            printf("[PERCEPTION] Table now reads %.1f mm (was %.1f): new baseline\n", tableNow, scanHeight);
+        }
+        scanHeight = tableNow;
+    }
+    else if (tableNow > scanHeight)
+    {
+        printf("[PERCEPTION] Table reads %.1f mm, further than the baseline %.1f: keeping the old baseline "
+               "(is the claw higher than at calibration?)\n", tableNow, scanHeight);
     }
     else
     {
-        xMotor.spin(reverse, SCANSPEED, percent);
+        printf("[PERCEPTION] Sensor reads %.1f mm at the start (baseline %.1f): something is under it, keeping the old baseline\n",
+               tableNow, scanHeight);
     }
 
-    while (!scanend(forwardScan) && count < ARRLENGTH)
-    {
-        if (Distance4.objectDistance(mm) < SCANHEIGHT - BOXTHRESHOLD) // front edge of a box
-        {
-            double startX = xMotor.position(turns) / CONVERSION_X;
-            double minDistance = SCANHEIGHT;
+    int count = sweeprail(startX, endX, SCANSPEED, scanHeight, false, boxes, scanStatus, x_cur);
 
-            if (boxdetect(minDistance)) // follows the box until its back edge passes
-            {
-                double endX = xMotor.position(turns) / CONVERSION_X;
-                boxes[count][0] = (startX + endX) / 2;      // centre of the box
-                boxes[count][1] = SCANHEIGHT - minDistance; // height of the box
-                count++;
-            }
+    if (scanStatus == SCAN_OK && count > MAXBOXES)
+    {
+        scanStatus = SCAN_TOOMANY;
+    }
+    for (int i = 0; i < count && scanStatus == SCAN_OK; i++)
+    {
+        if (boxes[i][BOXW] > MAXOBJWIDTH)
+        {
+            scanStatus = SCAN_MERGED;
         }
     }
-    xMotor.stop(brake);
-
-    // update the current position from the encoder, keeping it on the rail
-    // (the encoder can read slightly past the ends, which would make moveto() refuse to move)
-    x_cur = xMotor.position(turns) / CONVERSION_X;
-    if (x_cur > XMAX)
+    printf("[PERCEPTION] Scan %s: %d object(s), baseline %.1f mm\n", scanstatusname(scanStatus), count, scanHeight);
+    printboxes("[PERCEPTION]", boxes, count);
+    if (scanStatus == SCAN_TOOMANY)
     {
-        x_cur = XMAX;
+        printf("[ERROR] Found %d objects but the robot sorts at most %d. Remove the extra objects.\n", count, MAXBOXES);
     }
-    if (x_cur < 0)
+    if (scanStatus == SCAN_MERGED)
     {
-        x_cur = 0;
+        printf("[ERROR] An object wider than %d mm was seen: probably two boxes touching. Separate them.\n", MAXOBJWIDTH);
     }
-
     return count;
 }
